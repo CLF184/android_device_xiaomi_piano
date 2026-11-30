@@ -8,6 +8,52 @@ on:
   workflow_dispatch:
 
 jobs:
+  parted:
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - name: Build GNU Parted for ARM64 recovery
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev libblkid-dev
+          cd "$RUNNER_TEMP"
+          curl -fLS --retry 3 https://ftp.gnu.org/gnu/parted/parted-3.6.tar.xz -o parted-3.6.tar.xz
+          printf '%s  %s\n' 3b43dbe33cca0f9a18601ebab56b7852b128ec1a3df3a9b30ccde5e73359e612 parted-3.6.tar.xz | sha256sum -c -
+          tar -xf parted-3.6.tar.xz
+          cd parted-3.6
+          ./configure --disable-device-mapper --without-readline --disable-nls \
+            --disable-shared LDFLAGS=-static
+          make -j"$(nproc)" PARTEDLDFLAGS=-all-static
+          install -Dm755 parted/parted "$RUNNER_TEMP/parted-release/parted"
+          strip "$RUNNER_TEMP/parted-release/parted"
+          cp "$RUNNER_TEMP/parted-3.6.tar.xz" "$RUNNER_TEMP/parted-release/"
+
+      - name: Verify Parted on a disposable 4K-sector disk
+        run: |
+          set -euo pipefail
+          PARTED="$RUNNER_TEMP/parted-release/parted"
+          readelf -h "$PARTED" | grep -E 'Machine:.*AArch64'
+          readelf -l "$PARTED" > "$RUNNER_TEMP/parted-segments.txt"
+          if grep -q INTERP "$RUNNER_TEMP/parted-segments.txt"; then exit 1; fi
+          "$PARTED" --version
+          truncate -s 64M "$RUNNER_TEMP/parted-test.img"
+          LOOP=$(sudo losetup --find --show --sector-size 4096 "$RUNNER_TEMP/parted-test.img")
+          trap 'sudo losetup --detach "$LOOP"' EXIT
+          sudo "$PARTED" -s "$LOOP" unit s mklabel gpt mkpart esp fat32 256s 8447s set 1 esp on \
+            mkpart msr 8448s 12543s set 2 msftres on
+          sudo "$PARTED" -sm "$LOOP" unit s print > "$RUNNER_TEMP/parted-test.txt"
+          grep -Fx '1:256s:8447s:8192s::esp:boot, esp;' "$RUNNER_TEMP/parted-test.txt"
+          grep -Fx '2:8448s:12543s:4096s::msr:msftres;' "$RUNNER_TEMP/parted-test.txt"
+
+      - name: Upload Parted build and source
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: piano-parted-arm64
+          path: ${{ runner.temp }}/parted-release/
+          if-no-files-found: error
+
   gpt-test:
     runs-on: ubuntu-24.04
     permissions:
@@ -40,7 +86,7 @@ jobs:
           sudo python3 tools/verify-fixgpt.py "$RUNNER_TEMP/piano-gdisk"
 
   build:
-    needs: gpt-test
+    needs: [gpt-test, parted]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -135,6 +181,17 @@ jobs:
       - name: Check audit script syntax
         run: python3 -m py_compile device/xiaomi/piano/tools/piano16-elf-closure-audit.py
 
+      - name: Download ARM64 Parted
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: piano-parted-arm64
+          path: ${{ runner.temp }}/parted-release
+
+      - name: Add Parted to the recovery ramdisk
+        run: |
+          install -Dm755 "$RUNNER_TEMP/parted-release/parted" \
+            device/xiaomi/piano/recovery/root/system/bin/parted
+
       - name: Generate disposable CI AVB key
         run: |
           set -euo pipefail
@@ -214,7 +271,7 @@ jobs:
           IMG=out/target/product/piano/recovery.img
           python3 device/xiaomi/piano/tools/piano16-elf-closure-audit.py "$IMG"
 
-      - name: Verify AVB signature and GPT action
+      - name: Verify AVB signature and storage tools
         run: |
           python3 external/avb/avbtool.py verify_image --image out/target/product/piano/recovery.img --key device/xiaomi/piano/security/recovery_avb.pem
           ROOT=out/target/product/piano/recovery/root
@@ -223,6 +280,11 @@ jobs:
           test -x "$ROOT/system/bin/gdisk"
           test -x "$ROOT/system/bin/dmctl"
           test -x "$ROOT/system/bin/dmuserd"
+          cmp "$RUNNER_TEMP/parted-release/parted" "$ROOT/system/bin/parted"
+          test -x "$ROOT/system/bin/parted"
+          test -x "$ROOT/system/bin/mkfs.ntfs"
+          test -x "$ROOT/system/bin/mkfs.fat"
+          test -x "$ROOT/system/bin/make_f2fs"
           grep -aFq 'move the backup partition table' "$ROOT/system/bin/gdisk"
           grep -RFq 'tw_action=fixgpt' "$ROOT/twres"
 
@@ -230,8 +292,9 @@ jobs:
         run: |
           mkdir -p artifacts
           cp out/target/product/piano/recovery.img artifacts/twrp-GPT-piano.img
+          cp "$RUNNER_TEMP/parted-release/parted-3.6.tar.xz" artifacts/
           cd artifacts
-          sha256sum *.img > SHA256SUMS
+          sha256sum *.img *.tar.xz > SHA256SUMS
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
@@ -245,7 +308,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "twrp-gpt-${{ github.run_id }}-${{ github.run_attempt }}" artifacts/* --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --title "TWRP - piano - Fix GPT" --notes "Source: ${{ github.sha }}. Fixes the missing dmctl runtime dependency and removes all ESP/WIN-specific unmount handling. Advanced > Fix GPT uses the Nabu gdisk x/j/k/w sequence on existing sda-sdf disks with runtime geometry. Six disposable 4K-sector regression layouts passed CRC, partition-entry/payload preservation and repeat-execution checks. Image invariants, ELF closure, packaged gdisk/dmctl and AVB signature audited. Signed with a disposable CI AVB key. GPT writes have not been tested on a physical tablet."
+          NTFS_COMMIT=$(git -C external/ntfs-3g rev-parse HEAD)
+          gh release create "twrp-gpt-${{ github.run_id }}-${{ github.run_attempt }}" artifacts/* \
+            --repo "${{ github.repository }}" --target "${{ github.sha }}" --prerelease --latest=false \
+            --title "TWRP - piano - Fix GPT and partition tools" \
+            --notes "Device tree commit ${{ github.sha }}. Adds ARM64 GNU Parted 3.6 and mkfs.ntfs to TWRP. Parted passed an ESP and MSR test on a disposable 4K-sector disk. Includes the existing Fix GPT action, mkfs.fat and make_f2fs. The build checks image structure, ELF dependencies and AVB signature. The CI AVB signature uses a disposable key. GNU Parted source is attached. NTFS formatter source is at https://github.com/LineageOS/android_external_ntfs-3g/tree/$NTFS_COMMIT."
 
       - name: Remove disposable CI AVB key
         if: always()
