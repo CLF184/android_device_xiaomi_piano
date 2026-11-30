@@ -212,6 +212,12 @@ TW_EXCLUDE_DEFAULT_USB_INIT := true
 # Stock vendor fstab contains a duplicate unsupported mifs /data entry.
 TW_SKIP_ADDITIONAL_FSTAB := true
 
+# Package the NTFS formatter through OrangeFox's recovery relink rules.
+TW_RECOVERY_ADDITIONAL_RELINK_BINARY_FILES += $(TARGET_OUT_EXECUTABLES)/mkfs.ntfs
+TW_RECOVERY_ADDITIONAL_RELINK_LIBRARY_FILES += \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libntfs-3g.so \
+    $(TARGET_OUT_SHARED_LIBRARIES)/libfuse-lite.so
+
 # Dynamic partition / fastbootd support
 TW_INCLUDE_FASTBOOTD := true
 
