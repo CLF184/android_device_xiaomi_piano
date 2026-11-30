@@ -10,7 +10,7 @@ on:
 env:
   DEVICE_PATH: device/xiaomi/piano
   DEVICE_NAME: piano
-  SOURCE_SHA: 8aa37fc6002c35189981564dfb5d7ca76c90fd3e
+  SOURCE_SHA: 770f1c2234bd1b74737d0986d0cca8c2d3695557
 
 jobs:
   gpt-test:
@@ -189,7 +189,7 @@ jobs:
       - name: Gate - ELF closure
         run: python3 "$DEVICE_PATH/tools/piano16-elf-closure-audit.py" "out/target/product/$DEVICE_NAME/recovery.img"
 
-      - name: Verify AVB signature and GPT action
+      - name: Verify AVB signature and storage tools
         run: |
           python3 external/avb/avbtool.py verify_image --image out/target/product/piano/recovery.img --key device/xiaomi/piano/security/recovery_avb.pem
           ROOT=out/target/product/piano/recovery/root
@@ -198,6 +198,12 @@ jobs:
           test -x "$ROOT/system/bin/gdisk"
           test -x "$ROOT/system/bin/dmctl"
           test -x "$ROOT/system/bin/dmuserd"
+          # Keep the exact ArKT binary tested on Xiaomi Pad 8 Pro.
+          printf '%s  %s\n' 0efab3de460510fd9033ba427d4b910eb6f99890efd30650a019cb6e30ae2c19 "$ROOT/system/bin/parted" | sha256sum -c -
+          test -x "$ROOT/system/bin/parted"
+          test -x "$ROOT/system/bin/mkfs.ntfs"
+          test -x "$ROOT/system/bin/mkfs.fat"
+          test -x "$ROOT/system/bin/make_f2fs"
           grep -aFq 'move the backup partition table' "$ROOT/system/bin/gdisk"
           grep -RFq 'tw_action=fixgpt' "$ROOT/twres"
 
@@ -220,7 +226,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "orangefox-gpt-${{ github.run_id }}-${{ github.run_attempt }}" artifacts/* --repo "${{ github.repository }}" --target "$SOURCE_SHA" --prerelease --title "OrangeFox - piano - Fix GPT" --notes "Source: $SOURCE_SHA. Includes the required dmctl runtime dependency and removes all ESP/WIN-specific unmount handling. Advanced > Fix GPT uses the same Nabu gdisk x/j/k/w sequence and piano preparation as the TWRP build, with runtime geometry on existing sda-sdf disks. Six disposable 4K-sector layouts passed CRC, partition-entry/payload preservation and repeat-execution checks. Image invariants, ELF closure, packaged gdisk/dmctl and AVB signature audited. Signed with a disposable CI AVB key. GPT writes have not been tested on a physical tablet."
+          NTFS_COMMIT=$(git -C external/ntfs-3g rev-parse HEAD)
+          gh release create "orangefox-gpt-${{ github.run_id }}-${{ github.run_attempt }}" artifacts/* \
+            --repo "${{ github.repository }}" --target "$SOURCE_SHA" --prerelease --latest=false \
+            --title "OrangeFox - piano - Fix GPT and partition tools" \
+            --notes "Device tree commit $SOURCE_SHA. Adds the exact ARM64 Parted 3.6 binary supplied by ArKT and tested on piano, plus mkfs.ntfs from the OrangeFox build tree. Includes the existing Fix GPT action, mkfs.fat and make_f2fs. The build checks GPT regression layouts, image structure, ELF dependencies and AVB signature. The CI AVB signature uses a disposable key. [ArKT Parted binary](https://github.com/ArKT-7/twrp_device_xiaomi_nabu/blob/9bf1fd3b182d9884f7f9309c40e8376cdc8e37d4/recovery/root/system/bin/parted) · [GNU Parted 3.6 source](https://ftp.gnu.org/gnu/parted/parted-3.6.tar.xz) · [NTFS formatter source](https://github.com/LineageOS/android_external_ntfs-3g/tree/$NTFS_COMMIT)."
 
       - name: Remove disposable CI AVB key
         if: always()
